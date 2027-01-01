@@ -2,7 +2,14 @@ import json
 import re
 import os
 
-CONFIG_PATH = "dist/config.json"
+CONFIG_PATH = os.environ.get("CONFIG_PATH", "dist/config.json")
+
+# 广告拦截编译产物配置
+ADBLOCK_TAG = "AdBlock-Merged"
+LEGACY_ADBLOCK_TAGS = {"AWAvenue-Ads", "AdBlock-Merged"}
+DEFAULT_ADBLOCK_SRS_URL = (
+    "https://raw.githubusercontent.com/YJCXACE/sing-box-subscribe/main/dist/adblock-merged.srs"
+)
 
 REGIONS = [
     ("HK", re.compile(r"^HK", re.IGNORECASE)),
@@ -63,7 +70,6 @@ URLTEST_LAZY = False
 
 def patch_djjc_hysteria2(config, sub_url):
     import urllib.request
-    import base64
 
     try:
         req = urllib.request.Request(sub_url, headers={"User-Agent": "Mozilla/5.0"})
@@ -158,6 +164,82 @@ def patch_djjc_hysteria2(config, sub_url):
     return config
 
 
+def _rule_uses_legacy_adblock(rule):
+    rs = rule.get("rule_set")
+    if isinstance(rs, str):
+        return rs in LEGACY_ADBLOCK_TAGS
+    if isinstance(rs, list):
+        return any(tag in LEGACY_ADBLOCK_TAGS for tag in rs)
+    return False
+
+
+def inject_adblock(config):
+    """替换为合并编译的 AdBlock-Merged.srs，并注入 DNS + Route 双层 reject"""
+    srs_url = os.environ.get("ADBLOCK_SRS_URL", "").strip() or DEFAULT_ADBLOCK_SRS_URL
+    env_detour = os.environ.get("ADBLOCK_DETOUR", "").strip()
+
+    route = config.setdefault("route", {})
+    rule_sets = route.setdefault("rule_set", [])
+
+    # 自动继承旧广告规则集或其他远程规则集的 download_detour，防止安卓端启动死锁
+    inherited_detour = None
+    for rs in rule_sets:
+        if rs.get("tag") in LEGACY_ADBLOCK_TAGS and rs.get("download_detour"):
+            inherited_detour = rs["download_detour"]
+            break
+    if not inherited_detour:
+        for rs in rule_sets:
+            if rs.get("type") == "remote" and rs.get("download_detour"):
+                inherited_detour = rs["download_detour"]
+                break
+
+    detour = env_detour or inherited_detour or "Direct"
+
+    # 1. 更新 route.rule_set
+    rule_sets = [rs for rs in rule_sets if rs.get("tag") not in LEGACY_ADBLOCK_TAGS]
+    adblock_rs = {
+        "tag": ADBLOCK_TAG,
+        "type": "remote",
+        "format": "binary",
+        "url": srs_url,
+        "download_detour": detour,
+        "update_interval": "1d",
+    }
+    rule_sets.insert(0, adblock_rs)
+    route["rule_set"] = rule_sets
+
+    # 2. 更新 route.rules（插在 sniff / hijack-dns 之后，所有直连与业务分流规则之前）
+    route_rules = [r for r in route.get("rules", []) if not _rule_uses_legacy_adblock(r)]
+    route_insert_idx = 0
+    for i, r in enumerate(route_rules):
+        action = r.get("action")
+        if action in ("sniff", "hijack-dns") or r.get("protocol") == "dns":
+            route_insert_idx = i + 1
+        else:
+            break
+    route_rules.insert(route_insert_idx, {"rule_set": [ADBLOCK_TAG], "action": "reject"})
+    route["rules"] = route_rules
+
+    # 3. 更新 dns.rules（DNS 层同步 reject，阻断广告域名解析，避免超时卡顿）
+    dns = config.get("dns")
+    if isinstance(dns, dict) and isinstance(dns.get("rules"), list):
+        dns_rules = [r for r in dns["rules"] if not _rule_uses_legacy_adblock(r)]
+        dns_insert_idx = 0
+        for i, r in enumerate(dns_rules):
+            if "clash_mode" in r or r.get("outbound") == "any":
+                dns_insert_idx = i + 1
+            else:
+                break
+        dns_rules.insert(dns_insert_idx, {"rule_set": [ADBLOCK_TAG], "action": "reject"})
+        dns["rules"] = dns_rules
+        print(f"[adblock] 已注入 DNS(位置:{dns_insert_idx}) + Route(位置:{route_insert_idx}) 双层拦截")
+    else:
+        print(f"[adblock] 未发现 dns.rules，已注入 Route(位置:{route_insert_idx}) 拦截")
+
+    print(f"[adblock] 规则集URL: {srs_url} (download_detour={detour})")
+    return config
+
+
 def main():
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
         config = json.load(f)
@@ -239,6 +321,9 @@ def main():
     else:
         print("[patch_djjc] SUB_URL_2未设置,跳过补填")
 
+    # 注入合并编译的广告拦截规则（DNS + Route 双层）
+    config = inject_adblock(config)
+
     # 读取自定义收藏网址列表,动态注入路由规则
     custom_domains_path = "custom_domains.txt"
     if os.path.exists(custom_domains_path):
@@ -254,24 +339,18 @@ def main():
                 "action": "route",
                 "outbound": "⭐收藏网址"
             }
-            # 找到第一条"业务"路由规则的位置(广告拦截规则之后),插在那里
-            # 结构性规则:sniff/hijack-dns/private-ip/QUIC拦截/广告拦截
-            # 业务规则:Google/Bahamut/Discord/Steam等有具体outbound的规则
             structural_actions = {"sniff", "hijack-dns", "reject"}
             structural_outbounds = {"Direct"}
-            insert_pos = len(config["route"]["rules"])  # 兜底:插到末尾
+            insert_pos = len(config["route"]["rules"])
             for i, r in enumerate(config["route"]["rules"]):
                 action = r.get("action", "route")
                 outbound = r.get("outbound", "")
-                rule_set = r.get("rule_set", [])
-                # 跳过系统性规则
                 if action in structural_actions:
                     continue
                 if outbound in structural_outbounds:
                     continue
-                if rule_set == ["AWAvenue-Ads"]:
+                if _rule_uses_legacy_adblock(r):
                     continue
-                # 第一条真正的业务规则
                 insert_pos = i
                 break
             config["route"]["rules"].insert(insert_pos, fav_rule)
