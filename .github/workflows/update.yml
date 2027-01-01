@@ -2,7 +2,7 @@ name: Update sing-box config
 
 on:
   schedule:
-    - cron: '0 0 * * *'      # 每天跑一次,UTC 0:00 = 北京时间早8:00（已修复原 0 0 1 * * 每月1号的问题）
+    - cron: '0 0 * * *'      # 每天跑一次,UTC 0:00 = 北京时间早8:00
   workflow_dispatch: {}      # 允许在Actions页面手动点击运行
 
 permissions:
@@ -27,7 +27,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          DL_URL=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}"             "https://api.github.com/repos/SagerNet/sing-box/releases/latest"             | jq -r '[.assets[] | select((.name | endswith("-linux-amd64.tar.gz") or endswith("-linux-amd64-glibc.tar.gz")) and (.name | contains("musl") | not) and (.name | contains("fips") | not))][0].browser_download_url')
+          DL_URL=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/SagerNet/sing-box/releases/latest" \
+            | jq -r '[.assets[] | select((.name | endswith("-linux-amd64.tar.gz") or endswith("-linux-amd64-glibc.tar.gz")) and (.name | contains("musl") | not) and (.name | contains("fips") | not))][0].browser_download_url')
           test -n "$DL_URL" && test "$DL_URL" != "null"
           curl -fsSL "$DL_URL" -o /tmp/sing-box.tar.gz
           tar -xzf /tmp/sing-box.tar.gz -C /tmp
@@ -60,14 +62,12 @@ jobs:
           echo ""
           python -c "import json; json.load(open('dist/config.json', encoding='utf-8'))"
 
-      - name: Build merged adblock rule-set (.srs)
+      - name: Build merged inline adblock rules
         run: python build_adblock.py
 
-      - name: Split auto-select group by region and inject adblock
+      - name: Split auto-select group by region and inline adblock
         env:
           SUB_URL_2: ${{ secrets.SUB_URL_2 }}
-          ADBLOCK_SRS_URL: "https://cdn.jsdelivr.net/gh/${{ github.repository }}@main/dist/adblock-merged.srs"
-          ADBLOCK_DETOUR: "Direct"
         run: |
           python postprocess.py
           python -c "import json; json.load(open('dist/config.json', encoding='utf-8'))"
@@ -79,11 +79,11 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add dist/config.json dist/adblock-merged.srs
+          git rm -f --ignore-unmatch dist/adblock-merged.srs
+          git add dist/config.json dist/adblock-merged.json
           git diff --cached --quiet || git commit -m "auto update config $(date -u +%Y-%m-%dT%H:%M:%SZ)"
           git push
 
       - name: Purge jsdelivr CDN cache
         run: |
           curl -s "https://purge.jsdelivr.net/gh/${{ github.repository }}@main/dist/config.json" || true
-          curl -s "https://purge.jsdelivr.net/gh/${{ github.repository }}@main/dist/adblock-merged.srs" || true
