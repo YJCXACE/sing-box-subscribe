@@ -3,13 +3,11 @@ import re
 import os
 
 CONFIG_PATH = os.environ.get("CONFIG_PATH", "dist/config.json")
+ADBLOCK_JSON_PATH = os.environ.get("ADBLOCK_JSON_PATH", "dist/adblock-merged.json")
 
-# 广告拦截编译产物配置
+# 广告拦截内联规则配置（使用 inline 彻底规避安卓端 remote rule-set 启动 DNS 死锁）
 ADBLOCK_TAG = "AdBlock-Merged"
 LEGACY_ADBLOCK_TAGS = {"AWAvenue-Ads", "AdBlock-Merged"}
-DEFAULT_ADBLOCK_SRS_URL = (
-    "https://raw.githubusercontent.com/YJCXACE/sing-box-subscribe/main/dist/adblock-merged.srs"
-)
 
 REGIONS = [
     ("HK", re.compile(r"^HK", re.IGNORECASE)),
@@ -154,7 +152,6 @@ def patch_djjc_hysteria2(config, sub_url):
         info = extra[matched_name]
         # server_ports/hop_interval 暂时跳过
         # pinSHA256在sing-box里没有对应字段,改为设置insecure=true跳过证书验证
-        # 原理:原始节点用pinSHA256替代域名验证,sing-box不支持所以改用insecure
         if info["fingerprint"]:
             tls = o.setdefault("tls", {})
             tls["insecure"] = True
@@ -174,36 +171,28 @@ def _rule_uses_legacy_adblock(rule):
 
 
 def inject_adblock(config):
-    """替换为合并编译的 AdBlock-Merged.srs，并注入 DNS + Route 双层 reject"""
-    srs_url = os.environ.get("ADBLOCK_SRS_URL", "").strip() or DEFAULT_ADBLOCK_SRS_URL
-    env_detour = os.environ.get("ADBLOCK_DETOUR", "").strip()
+    """将合并后的广告规则以 inline 方式嵌入 config.json，并注入 DNS + Route 双层 reject"""
+    if not os.path.exists(ADBLOCK_JSON_PATH):
+        print(f"[adblock] 未找到 {ADBLOCK_JSON_PATH}，跳过广告规则注入")
+        return config
+
+    with open(ADBLOCK_JSON_PATH, "r", encoding="utf-8") as f:
+        adblock_data = json.load(f)
+
+    adblock_rules = adblock_data.get("rules", [])
+    if not adblock_rules:
+        print(f"[adblock] {ADBLOCK_JSON_PATH} 规则为空，跳过注入")
+        return config
 
     route = config.setdefault("route", {})
     rule_sets = route.setdefault("rule_set", [])
 
-    # 自动继承旧广告规则集或其他远程规则集的 download_detour，防止安卓端启动死锁
-    inherited_detour = None
-    for rs in rule_sets:
-        if rs.get("tag") in LEGACY_ADBLOCK_TAGS and rs.get("download_detour"):
-            inherited_detour = rs["download_detour"]
-            break
-    if not inherited_detour:
-        for rs in rule_sets:
-            if rs.get("type") == "remote" and rs.get("download_detour"):
-                inherited_detour = rs["download_detour"]
-                break
-
-    detour = env_detour or inherited_detour or "Direct"
-
-    # 1. 更新 route.rule_set
+    # 1. 更新 route.rule_set：直接内联（与 Apple-Site / China-Site 一致，开机零网络请求）
     rule_sets = [rs for rs in rule_sets if rs.get("tag") not in LEGACY_ADBLOCK_TAGS]
     adblock_rs = {
         "tag": ADBLOCK_TAG,
-        "type": "remote",
-        "format": "binary",
-        "url": srs_url,
-        "download_detour": detour,
-        "update_interval": "1d",
+        "type": "inline",
+        "rules": adblock_rules,
     }
     rule_sets.insert(0, adblock_rs)
     route["rule_set"] = rule_sets
@@ -220,7 +209,7 @@ def inject_adblock(config):
     route_rules.insert(route_insert_idx, {"rule_set": [ADBLOCK_TAG], "action": "reject"})
     route["rules"] = route_rules
 
-    # 3. 更新 dns.rules（DNS 层同步 reject，阻断广告域名解析，避免超时卡顿）
+    # 3. 更新 dns.rules（DNS 层同步 reject，阻断广告域名解析）
     dns = config.get("dns")
     if isinstance(dns, dict) and isinstance(dns.get("rules"), list):
         dns_rules = [r for r in dns["rules"] if not _rule_uses_legacy_adblock(r)]
@@ -232,11 +221,10 @@ def inject_adblock(config):
                 break
         dns_rules.insert(dns_insert_idx, {"rule_set": [ADBLOCK_TAG], "action": "reject"})
         dns["rules"] = dns_rules
-        print(f"[adblock] 已注入 DNS(位置:{dns_insert_idx}) + Route(位置:{route_insert_idx}) 双层拦截")
+        print(f"[adblock] 已内联注入 DNS(位置:{dns_insert_idx}) + Route(位置:{route_insert_idx}) 双层拦截")
     else:
-        print(f"[adblock] 未发现 dns.rules，已注入 Route(位置:{route_insert_idx}) 拦截")
+        print(f"[adblock] 未发现 dns.rules，已内联注入 Route(位置:{route_insert_idx}) 拦截")
 
-    print(f"[adblock] 规则集URL: {srs_url} (download_detour={detour})")
     return config
 
 
@@ -321,7 +309,7 @@ def main():
     else:
         print("[patch_djjc] SUB_URL_2未设置,跳过补填")
 
-    # 注入合并编译的广告拦截规则（DNS + Route 双层）
+    # 内联注入合并后的广告拦截规则（DNS + Route 双层）
     config = inject_adblock(config)
 
     # 读取自定义收藏网址列表,动态注入路由规则
@@ -358,9 +346,12 @@ def main():
         else:
             print("[custom_domains] 列表为空,跳过注入")
 
+    # 使用紧凑 JSON 序列化，大幅降低 config.json 体积与手机端解析耗时
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(config, f, ensure_ascii=False, indent=4)
+        json.dump(config, f, ensure_ascii=False, separators=(",", ":"))
 
+    size_mb = os.path.getsize(CONFIG_PATH) / (1024 * 1024)
+    print(f"[config] 输出完成: {CONFIG_PATH} ({size_mb:.2f} MB)")
     print("生成的地区组: " + str(sorted(valid_tags)))
     if missing_tags:
         print("以下地区本次没有节点,已从选择器中摘除引用: " + str(sorted(missing_tags)))

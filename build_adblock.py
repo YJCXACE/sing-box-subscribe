@@ -1,13 +1,10 @@
 import json
 import os
-import shutil
-import subprocess
-import tempfile
 import urllib.request
 
-OUTPUT_SRS = "dist/adblock-merged.srs"
+OUTPUT_JSON = "dist/adblock-merged.json"
 WHITELIST_PATH = "adblock_whitelist.txt"
-MIN_TOTAL_RULES = 1000  # 低于此阈值视为拉取异常，保留上一版 .srs
+MIN_TOTAL_RULES = 1000  # 低于此阈值视为拉取异常，保留上一版缓存
 
 SOURCES = [
     {
@@ -91,114 +88,113 @@ def collect_domain_rules(rules, buckets):
 
 
 def collect_domains_txt(text, buckets):
-    """解析纯域名列表（如 anti-ad-domains.txt），写入 domain_suffix"""
+    """解析纯域名列表（如 anti-ad domains.txt），写入 domain_suffix"""
     for line in text.splitlines():
         s = line.strip().lower()
         if not s or s.startswith("#") or s.startswith("!"):
             continue
-        if " " in s or "	" in s:
+        if " " in s or "\t" in s:
             s = s.split()[-1]
         s = s.lstrip("*.")
         if s and "." in s and "/" not in s:
             buckets["domain_suffix"].add(s)
 
 
-def main():
-    sing_box_bin = shutil.which("sing-box")
-    if not sing_box_bin:
-        raise RuntimeError("未找到 sing-box 可执行文件，请先在 GitHub Actions 中安装 sing-box")
+def prune_redundant_subdomains(suffix_set, domain_set):
+    """移除已被父级 domain_suffix 覆盖的子域名，大幅减小内联配置体积"""
+    cleaned_suffixes = {s.lstrip(".") for s in suffix_set if s.lstrip(".")}
+    pruned_suffix = set()
+    for d in sorted(cleaned_suffixes, key=lambda x: x.count(".")):
+        parts = d.split(".")
+        covered = False
+        for i in range(1, len(parts)):
+            if ".".join(parts[i:]) in pruned_suffix:
+                covered = True
+                break
+        if not covered:
+            pruned_suffix.add(d)
 
+    pruned_domain = set()
+    for d in domain_set:
+        clean = d.lstrip(".")
+        if not clean:
+            continue
+        parts = clean.split(".")
+        covered = False
+        for i in range(len(parts)):
+            if ".".join(parts[i:]) in pruned_suffix:
+                covered = True
+                break
+        if not covered:
+            pruned_domain.add(clean)
+
+    return pruned_suffix, pruned_domain
+
+
+def main():
     buckets = {k: set() for k in DOMAIN_KEYS}
     succeeded = 0
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        for src in SOURCES:
-            name = src["name"]
-            fmt = src["format"]
-            try:
-                raw, used_url = download_bytes(src["urls"])
-                before = sum(len(v) for v in buckets.values())
+    for src in SOURCES:
+        name = src["name"]
+        fmt = src["format"]
+        try:
+            raw, used_url = download_bytes(src["urls"])
+            before = sum(len(v) for v in buckets.values())
+            if fmt == "domains_txt":
+                collect_domains_txt(raw.decode("utf-8", errors="ignore"), buckets)
+            else:
+                data = json.loads(raw.decode("utf-8"))
+                collect_domain_rules(data.get("rules", []), buckets)
+            after = sum(len(v) for v in buckets.values())
+            succeeded += 1
+            print(f"[adblock] {name} 拉取成功 ({used_url})，新增规则: {after - before}")
+        except Exception as e:
+            print(f"[adblock] 警告: {name} 处理失败，跳过该源: {e}")
 
-                if fmt == "domains_txt":
-                    collect_domains_txt(raw.decode("utf-8", errors="ignore"), buckets)
-                elif fmt == "srs":
-                    srs_in = os.path.join(tmpdir, f"{name}.srs")
-                    json_out = os.path.join(tmpdir, f"{name}.json")
-                    with open(srs_in, "wb") as f:
-                        f.write(raw)
-                    subprocess.run(
-                        [sing_box_bin, "rule-set", "decompile", "--output", json_out, srs_in],
-                        check=True,
-                    )
-                    with open(json_out, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    collect_domain_rules(data.get("rules", []), buckets)
-                else:
-                    data = json.loads(raw.decode("utf-8"))
-                    collect_domain_rules(data.get("rules", []), buckets)
+    # 应用白名单剔除（在父域裁剪前执行，避免白名单被误判）
+    whitelist = load_whitelist(WHITELIST_PATH)
+    if whitelist:
+        removed = 0
+        for key in ("domain", "domain_suffix"):
+            before_len = len(buckets[key])
+            buckets[key] -= whitelist
+            removed += before_len - len(buckets[key])
+        print(f"[adblock] 白名单共剔除 {removed} 条规则")
 
-                after = sum(len(v) for v in buckets.values())
-                succeeded += 1
-                print(f"[adblock] {name} 拉取成功 ({used_url})，新增规则: {after - before}")
-            except Exception as e:
-                print(f"[adblock] 警告: {name} 处理失败，跳过该源: {e}")
+    # 裁剪冗余子域名，缩小内联体积
+    raw_count = len(buckets["domain_suffix"]) + len(buckets["domain"])
+    buckets["domain_suffix"], buckets["domain"] = prune_redundant_subdomains(
+        buckets["domain_suffix"], buckets["domain"]
+    )
+    pruned_count = len(buckets["domain_suffix"]) + len(buckets["domain"])
+    print(f"[adblock] 子域去重压缩: {raw_count} -> {pruned_count} 条")
 
-        # 规范化 domain_suffix 并去除 domain 中的重复项
-        normalized_suffix = set()
-        for item in buckets["domain_suffix"]:
-            clean = item.lstrip(".")
-            if clean:
-                normalized_suffix.add(clean)
-        buckets["domain_suffix"] = normalized_suffix
-        buckets["domain"] = {d for d in buckets["domain"] if d not in normalized_suffix}
+    total = sum(len(v) for v in buckets.values())
+    print(
+        "[adblock] 合并汇总: "
+        + ", ".join(f"{k}={len(buckets[k])}" for k in DOMAIN_KEYS)
+        + f", 总计={total} (成功源 {succeeded}/{len(SOURCES)})"
+    )
 
-        # 应用白名单剔除
-        whitelist = load_whitelist(WHITELIST_PATH)
-        if whitelist:
-            removed = 0
-            for key in ("domain", "domain_suffix"):
-                before_len = len(buckets[key])
-                buckets[key] -= whitelist
-                removed += before_len - len(buckets[key])
-            print(f"[adblock] 白名单共剔除 {removed} 条规则")
+    if total < MIN_TOTAL_RULES:
+        if os.path.exists(OUTPUT_JSON):
+            print(f"[adblock] 规则总数 {total} 低于阈值 {MIN_TOTAL_RULES}，保留原有 {OUTPUT_JSON}")
+            return
+        raise RuntimeError(f"规则总数 {total} 异常偏低且无旧缓存可用")
 
-        total = sum(len(v) for v in buckets.values())
-        print(
-            "[adblock] 合并汇总: "
-            + ", ".join(f"{k}={len(buckets[k])}" for k in DOMAIN_KEYS)
-            + f", 总计={total} (成功源 {succeeded}/{len(SOURCES)})"
-        )
+    rule_obj = {k: sorted(buckets[k]) for k in DOMAIN_KEYS if buckets[k]}
+    merged_source = {
+        "version": 3,
+        "rules": [rule_obj],
+    }
 
-        if total < MIN_TOTAL_RULES:
-            if os.path.exists(OUTPUT_SRS):
-                print(f"[adblock] 规则总数 {total} 低于阈值 {MIN_TOTAL_RULES}，保留原有 {OUTPUT_SRS}")
-                return
-            raise RuntimeError(f"规则总数 {total} 异常偏低且无旧缓存可用")
+    os.makedirs(os.path.dirname(OUTPUT_JSON), exist_ok=True)
+    with open(OUTPUT_JSON, "w", encoding="utf-8") as f:
+        json.dump(merged_source, f, ensure_ascii=False, separators=(",", ":"))
 
-        # 构造 sing-box v3 源规则并编译为二进制 .srs
-        rule_obj = {k: sorted(buckets[k]) for k in DOMAIN_KEYS if buckets[k]}
-        merged_source = {
-            "version": 3,
-            "rules": [rule_obj],
-        }
-
-        merged_json_path = os.path.join(tmpdir, "adblock-merged.json")
-        compiled_srs_path = os.path.join(tmpdir, "adblock-merged.srs")
-        with open(merged_json_path, "w", encoding="utf-8") as f:
-            json.dump(merged_source, f, ensure_ascii=False)
-
-        subprocess.run(
-            [sing_box_bin, "rule-set", "compile", "--output", compiled_srs_path, merged_json_path],
-            check=True,
-        )
-
-        if not os.path.exists(compiled_srs_path) or os.path.getsize(compiled_srs_path) == 0:
-            raise RuntimeError("编译产物为空")
-
-        os.makedirs(os.path.dirname(OUTPUT_SRS), exist_ok=True)
-        shutil.copyfile(compiled_srs_path, OUTPUT_SRS)
-        size_kb = os.path.getsize(OUTPUT_SRS) / 1024
-        print(f"[adblock] 编译成功: {OUTPUT_SRS} ({size_kb:.1f} KB)")
+    size_kb = os.path.getsize(OUTPUT_JSON) / 1024
+    print(f"[adblock] 内联规则生成成功: {OUTPUT_JSON} ({size_kb:.1f} KB)")
 
 
 if __name__ == "__main__":
